@@ -17,6 +17,7 @@
 --      - http3.collectGarbage()
 --      - http3.pumpEvents(seconds)
 --      - http3.setPins{ hosts, pins, expires } — привязка ключей (по желанию)
+--      - http3.setLogLevel("off" | "info" | "debug") — журнал (по желанию)
 -------------------------------------------------------------------------------
 
 local M = {}
@@ -26,6 +27,33 @@ local activeListeners = {}
 
 -- Кэшированная ссылка на нативную C-библиотеку
 local nativeLib = nil
+
+-- ЖУРНАЛ — ТОЛЬКО ПО ПРОСЬБЕ ПРИЛОЖЕНИЯ (http3.setLogLevel). Без вызова
+-- плагин молчит на всех платформах: и эта обёртка, и нативный слой.
+--   "off"   — 0, молчит (так и по умолчанию);
+--   "info"  — 1, строка итога на каждый запрос: путь, ответ, время, протокол,
+--             новое или повторное соединение и сколько ушло на DNS, соединение
+--             и TLS (где платформа это сообщает), а также отказы и откаты;
+--   "debug" — 2, всё, что плагин умеет рассказать: ход гонки, пул
+--             соединений, события транспорта.
+-- Уровень меняется на ходу, без пересборки. Куда пишет: обёртка — print
+-- (консоль Solar2D, logcat «Corona», журнал устройства Apple); нативный слой
+-- — logcat с меткой HTTP3_Cronet (Android), журнал устройства «[HTTP3]»
+-- (iOS, macOS), %TEMP%\plugin_http3.log и отладочный вывод (Windows).
+local UROVNI = { off = 0, info = 1, debug = 2 }
+local IMENA_UROVNEY = { [0] = "off", [1] = "info", [2] = "debug" }
+local urovenZhurnala = 0
+
+local function zhurnal(uroven, ...)
+    if urovenZhurnala >= uroven then
+        print("[plugin.http3]", ...)
+    end
+end
+
+-- Адрес для журнала — без строки запроса: в ней бывают ключи и токены.
+local function bezZaprosa(url)
+    return (tostring(url):gsub("[?#].*$", ""))
+end
 
 --- Динамический поиск и загрузка нативного модуля C/C++
 -- @return table|nil Экземпляр нативной библиотеки или nil
@@ -114,7 +142,7 @@ local function loadNativeLibrary()
                 if loader then
                     local loadStatus, loadedLib = pcall(loader)
                     if loadStatus and type(loadedLib) == "table" and (loadedLib.request or loadedLib.initiateRequest) then
-                        print("[HTTP3 Lua] Успешно загружен нативный модуль C++ DLL:", path)
+                        zhurnal(2, "нативный модуль загружен:", path)
                         nativeLib = loadedLib
                         return nativeLib
                     end
@@ -123,7 +151,7 @@ local function loadNativeLibrary()
         end
     end
 
-    print("[HTTP3 Lua] ОШИБКА: Нативный модуль C++ DLL не найден ни в одной из директорий!")
+    zhurnal(1, "нативный модуль не найден — запросы идут через network.request")
     return nil
 end
 
@@ -207,8 +235,8 @@ function M.request(url, method, listener, params)
             -- сорвался, и по журналу игры разобрать нечего.
             local prichina = event.response
             if prichina == nil or prichina == "" then prichina = "причина не передана" end
-            print("HTTP3: Нативный транспорт недоступен (" .. tostring(url) .. "): "
-                  .. tostring(prichina) .. ". Переключение на Solar2D network.request.")
+            zhurnal(1, "нативный транспорт недоступен (" .. bezZaprosa(url) .. "): "
+                  .. tostring(prichina) .. " — повтор через network.request")
             if network and network.request then
                 network.request(url, httpMethod, callbackListener, params_dlya_otkata())
             end
@@ -225,6 +253,10 @@ function M.request(url, method, listener, params)
                 event.transport = event.transport or (nativeLib and "Native HTTP/3" or "Solar2D network.request (Fallback)")
                 event.protocol = event.protocol or (nativeLib and "HTTP/3 (QUIC / h3)" or "HTTP/2.0 (Fallback)")
                 event.isNative = (nativeLib ~= nil)
+                if event.phase == "ended" then
+                    zhurnal(2, "ответ " .. httpMethod .. " " .. bezZaprosa(url) .. ": status " .. tostring(event.status)
+                        .. (event.isError and (", ошибка " .. tostring(event.reason or event.error)) or ""))
+                end
             end
             if callbackListener then
                 if type(callbackListener) == "function" then
@@ -235,6 +267,8 @@ function M.request(url, method, listener, params)
             end
         end
     end
+
+    zhurnal(2, "запрос " .. httpMethod .. " " .. bezZaprosa(url) .. ", таймаут " .. tostring(timeout) .. " с")
 
     -- 1. Вызов нативного C/C++/Java модуля
     local cLib = loadNativeLibrary()
@@ -426,7 +460,7 @@ function M.request(url, method, listener, params)
         end, params_dlya_otkata())
     end
 
-    print("[WARNING] HTTP3: Ни нативный плагин HTTP/3, ни сетевой стек network.request недоступны.")
+    zhurnal(1, "ни нативного слоя, ни network.request — запрос не отправлен: " .. bezZaprosa(url))
     return nil
 end
 
@@ -578,6 +612,43 @@ function M.setPins(nabor)
     local ok, prinyat, prichina = pcall(cLib.setPins, nabor.hosts, nabor.pins, nabor.expires)
     if not ok then return false, tostring(prinyat) end
     return prinyat == true, prichina
+end
+
+--- Уровень журнала плагина. ПО ЖЕЛАНИЮ: без вызова плагин не пишет ничего.
+--
+--   local ok, nativnyy = http3.setLogLevel("info")   -- "off" | "info" | "debug"
+--
+-- Принимается и число 0, 1, 2; nil — "off". Звать можно когда угодно, уровень
+-- действует со следующей записи. Строки движка Android, которые пишутся при
+-- его сборке (первый запрос), увидит только уровень, заданный ДО первого
+-- запроса.
+--
+-- Ответ: true и признак, что нативный слой уровень принял (false — нативного
+-- слоя нет или его сборка старше уровней журнала: тогда пишет только эта
+-- обёртка); false и причина — неверный уровень.
+function M.setLogLevel(uroven)
+    local n
+    if uroven == nil then
+        n = 0
+    elseif type(uroven) == "string" then
+        n = UROVNI[uroven:lower()]
+    elseif type(uroven) == "number" and IMENA_UROVNEY[uroven] then
+        n = uroven
+    end
+    if not n then
+        return false, "уровень журнала — \"off\", \"info\" или \"debug\""
+    end
+    urovenZhurnala = n
+    local cLib = loadNativeLibrary()
+    local nativnyy = false
+    if cLib and type(cLib.setLogLevel) == "function" then
+        local ok, prinyat = pcall(cLib.setLogLevel, n)
+        nativnyy = ok and prinyat ~= false
+    end
+    zhurnal(1, "журнал: " .. IMENA_UROVNEY[n] .. "; нативный слой: "
+        .. (not cLib and "нет — запросы идут через network.request"
+            or (nativnyy and "пишет" or "собран без уровней журнала")))
+    return true, nativnyy
 end
 
 --- Скачивание файла: те же аргументы, что у network.download в Solar2D.
