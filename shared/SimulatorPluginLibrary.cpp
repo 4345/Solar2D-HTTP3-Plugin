@@ -142,13 +142,20 @@ static int MyAtoi(const char* s) {
 //
 // Стандартной библиотеки здесь нет (см. шапку файла), поэтому число в строку
 // переводим сами.
-// Стенд включает журнал ключом сборки (build_stend.bat /DHTTP3_LOG_ENABLED=1),
-// не правя исходник.
+// УРОВЕНЬ ЖУРНАЛА задаёт приложение — http3.setLogLevel (setLogLevel ниже):
+//   0 — молчит (по умолчанию: без вызова журнала нет);
+//   1 — info: строка итога на каждый запрос (ZhurnalItoga) — путь гонки, ответ,
+//       время, тёплое или новое соединение, рукопожатие;
+//   2 — debug: всё, что пишет LogMsg / LogHexVal.
+// Прежде журнал включался только ключом сборки, и в выпускной DLL его не было
+// вовсе: чтобы посмотреть, что делает плагин у игрока, приходилось
+// пересобирать. Ключ остался для стендов: /DHTTP3_LOG_ENABLED=1 — начальный
+// уровень debug (build_stend.bat), без вызова setLogLevel.
 #ifndef HTTP3_LOG_ENABLED
-#define HTTP3_LOG_ENABLED 0   // 0 — собрать без журнала (боевая сборка)
+#define HTTP3_LOG_ENABLED 0
 #endif
+static volatile long g_UrovenZhurnala = HTTP3_LOG_ENABLED ? 2 : 0;
 
-#if HTTP3_LOG_ENABLED
 static void LogPutNum(unsigned long v, char* out, int* pos, int cap) {
     char tmp[16];
     int n = 0;
@@ -201,22 +208,13 @@ static void LogWrite(const char* msg, const char* dopolnenie, unsigned long chis
     stroka[pos] = 0;
     OutputDebugStringA(stroka);
 }
-#endif
 
 static void LogMsg(const char* msg) {
-#if HTTP3_LOG_ENABLED
-    LogWrite(msg, 0, 0, 0);
-#else
-    (void)msg;
-#endif
+    if (g_UrovenZhurnala >= 2) LogWrite(msg, 0, 0, 0);
 }
 
 static void LogHexVal(const char* label, unsigned long val) {
-#if HTTP3_LOG_ENABLED
-    LogWrite(label, 0, val, 1);
-#else
-    (void)label; (void)val;
-#endif
+    if (g_UrovenZhurnala >= 2) LogWrite(label, 0, val, 1);
 }
 
 typedef struct RequestResult {
@@ -549,6 +547,15 @@ typedef struct AsyncRequestContext {
     // слотов прогресса конечное число, и занимать их под каждый запрос
     // приложения незачем — счётчики ждёт только выгрузка и скачивание файлов.
     int progress;
+    // Для строки итога в журнале (уровень info, ZhurnalItoga): как запрос
+    // добрался до сервера. tyoploe — соединение QUIC взято из пула, prostoy_ms —
+    // сколько оно до этого простояло; rukopozhatie_ms — рукопожатие нового
+    // соединения; okno_ms — окно гонки, после которого стартовал TCP (tcp = 1).
+    volatile long tyoploe;
+    volatile long prostoy_ms;
+    volatile long rukopozhatie_ms;
+    volatile long okno_ms;
+    volatile long tcp;
 } AsyncRequestContext;
 
 // ===========================================================================
@@ -726,6 +733,58 @@ static volatile long g_PobedQuicPodryad = 0;
 static volatile long g_TcpVPolyote = 0;
 static void ZakrytSeansTcpEsliPora(void);
 
+// СТРОКА ИТОГА ЗАПРОСА — уровень info. Одна на запрос, пишет её тот, кто
+// публикует результат. По ней видно, где ушло время: путь гонки (QUIC или TCP
+// после окна), тёплое соединение из пула и сколько оно стояло, рукопожатие
+// нового. Адрес — без строки запроса: в ней бывают ключи.
+static void ZhurnalItoga(AsyncRequestContext* req, int is_error, int status, int len,
+                         const char* transport, const char* oshibka) {
+    if (g_UrovenZhurnala < 1 || !req) return;
+    char s[480];
+    int pos = 0, cap = sizeof(s);
+    LogPutStr("#", s, &pos, cap);
+    LogPutNum((unsigned long)req->id, s, &pos, cap);
+    LogPutStr(" ", s, &pos, cap);
+    LogPutStr(req->method[0] ? req->method : "GET", s, &pos, cap);
+    LogPutStr(" ", s, &pos, cap);
+    const char* u = req->url;
+    for (const char* p = u; p[0] && p[1] && p[2]; p++) {
+        if (p[0] == ':' && p[1] == '/' && p[2] == '/') { u = p + 3; break; }
+    }
+    for (int i = 0; u[i] && u[i] != '?' && u[i] != '#' && i < 160 && pos < cap - 1; i++) s[pos++] = u[i];
+    LogPutStr(is_error ? " -> ошибка «" : " -> ", s, &pos, cap);
+    if (is_error) {
+        LogPutStr(oshibka ? oshibka : "без причины", s, &pos, cap);
+        LogPutStr("»", s, &pos, cap);
+    } else {
+        LogPutNum((unsigned long)status, s, &pos, cap);
+        LogPutStr(", ", s, &pos, cap);
+        LogPutNum((unsigned long)(len > 0 ? len : 0), s, &pos, cap);
+        LogPutStr(" Б", s, &pos, cap);
+    }
+    LogPutStr(" за ", s, &pos, cap);
+    LogPutNum(GetTickCount() - req->nachalo, s, &pos, cap);
+    LogPutStr(" мс; ", s, &pos, cap);
+    if (transport) { LogPutStr(transport, s, &pos, cap); LogPutStr("; ", s, &pos, cap); }
+    if (req->tcp) {
+        LogPutStr("QUIC не соединился за окно ", s, &pos, cap);
+        LogPutNum((unsigned long)req->okno_ms, s, &pos, cap);
+        LogPutStr(" мс", s, &pos, cap);
+    } else if (req->tyoploe) {
+        LogPutStr("соединение тёплое, простой ", s, &pos, cap);
+        LogPutNum((unsigned long)req->prostoy_ms, s, &pos, cap);
+        LogPutStr(" мс", s, &pos, cap);
+    } else if (req->rukopozhatie_ms > 0) {
+        LogPutStr("соединение новое, рукопожатие ", s, &pos, cap);
+        LogPutNum((unsigned long)req->rukopozhatie_ms, s, &pos, cap);
+        LogPutStr(" мс", s, &pos, cap);
+    } else {
+        LogPutStr("соединение не установлено", s, &pos, cap);
+    }
+    s[pos] = 0;
+    LogWrite(s, 0, 0, 0);
+}
+
 static void RaceFinish(RaceContext* race, RaceOutcome outcome, int status,
                         const char* data, int len, const char* transport, const char* errMsg) {
     if (outcome == RACE_SUCCESS) {
@@ -733,6 +792,7 @@ static void RaceFinish(RaceContext* race, RaceOutcome outcome, int status,
         race->quicFinished = 1;
         if (race->quicDoneEvent) SetEvent(race->quicDoneEvent);
         if (__sync_bool_compare_and_swap(&race->winnerAssigned, 0, 1)) {
+            ZhurnalItoga(race->req, 0, status, len, transport, NULL);
             AddResult(race->req->id, 0, status, data, len, transport);
             __sync_add_and_fetch(&g_PobedQuicPodryad, 1);
             ZakrytSeansTcpEsliPora();
@@ -745,6 +805,7 @@ static void RaceFinish(RaceContext* race, RaceOutcome outcome, int status,
         // Публикуем результат ошибки если TCP завершён, отменён или QUIC потерпел сбой
         if (__sync_bool_compare_and_swap(&race->winnerAssigned, 0, 3)) {
             const char* msg = errMsg ? errMsg : "Transport failed";
+            ZhurnalItoga(race->req, 1, 0, 0, transport, msg);
             // "PinFail" — отказ привязки (checkRequest: PIN_FAILED, без повтора).
             AddResult(race->req->id, 1, 0, msg, MyStrLen(msg), RavnyStroki(transport, "PinFail") ? "PinFail" : "Error");
         }
@@ -1626,6 +1687,8 @@ static long __cdecl ConnectionCallback(HQUIC Connection, void* Context, QUIC_CON
                 c->nachalo_rukopozhatiya = 0;   // повторно на том же соединении не считаем
                 ZapomnitRukopozhatie(c->host, ushlo);
                 LogHexVal("  рукопожатие, мс", ushlo);
+                Http3State* zhdyot = c->ozhidayushchiy;
+                if (zhdyot && zhdyot->race && zhdyot->race->req) zhdyot->race->req->rukopozhatie_ms = (long)ushlo;
             }
             Http3State* pend = c->ozhidayushchiy;
             LogMsg(pend ? "ConnectionCallback: ожидающий запрос ЕСТЬ" : "ConnectionCallback: ожидающего запроса НЕТ");
@@ -1884,6 +1947,10 @@ static unsigned long __stdcall Http3ThreadFunc(void* param) {
     if (conn) {
         LogMsg("Http3ThreadFunc: соединение взято из пула (без рукопожатия)");
         LogHexVal("  занято ли соединение", (unsigned long)conn->zanyat);
+        if (race && race->req) {
+            race->req->tyoploe = 1;
+            race->req->prostoy_ms = (long)conn->prostoy;
+        }
         conn->ozhidayushchiy = state;
         state->connection = conn->connection;
         if (race) {
@@ -2368,6 +2435,7 @@ static unsigned long __stdcall Http1ThreadFunc(void* param) {
         LogMsg("Http1ThreadFunc: QUIC дал сбой или таймаут, TCP побеждает по Happy Eyeballs v3");
         g_PobedQuicPodryad = 0;   // полоса побед QUIC прервана
         if (__sync_bool_compare_and_swap(&race->winnerAssigned, 0, 2)) {
+            ZhurnalItoga(race->req, 0, status_val, resp_len, transport_name, NULL);
             AddResult(race->req->id, 0, status_val, resp_buf, resp_len, transport_name);
         }
     }
@@ -2439,6 +2507,10 @@ static unsigned long __stdcall RaceAndRequestThreadFunc(void* param) {
     // и НЕ завершилось успешно (quicSuccess == 1) за 250 мс, задействуем вторичный TCP
     if (race->quicSuccess == 0 && race->quicProgress == 0 && !race->winnerAssigned) {
         LogMsg("RaceAndRequestThreadFunc: QUIC не установил соединение (t=250ms или ошибка), запуск вторичной TCP попытки (Happy Eyeballs v3)...");
+        if (race->req) {
+            race->req->okno_ms = (long)oknoSoed;
+            race->req->tcp = 1;
+        }
         __sync_add_and_fetch(&race->refCount, 1);
         HANDLE hHttp1 = CreateThread(NULL, 0, Http1ThreadFunc, race, 0, NULL);
         if (hHttp1) CloseHandle(hHttp1);
@@ -2956,6 +3028,20 @@ static int pumpEvents( lua_State *L )
 // отпечатки "sha256/<base64>" SubjectPublicKeyInfo, expires — Unix-время
 // конца срока набора. Пустые hosts — привязка снята. Без вызова — проверка
 // только системная, как всегда.
+// setLogLevel(уровень) — 0 молчит, 1 info, 2 debug (см. g_UrovenZhurnala).
+// Ответ — true; неверный уровень — false. Обёртка переводит имена в числа.
+static int setLogLevel( lua_State *L )
+{
+    lua_Number n = luaL_checknumber(L, 1);
+    if (n < 0 || n > 2 || n != (lua_Number)(long)n) {
+        lua_pushboolean(L, 0);
+        return 1;
+    }
+    g_UrovenZhurnala = (long)n;
+    lua_pushboolean(L, 1);
+    return 1;
+}
+
 static int setPins( lua_State *L )
 {
     luaL_checktype(L, 1, LUA_TTABLE);
@@ -3022,6 +3108,7 @@ static int Open( lua_State *L )
         { "collectGarbage", collectGarbage },
         { "pumpEvents", pumpEvents },
         { "setPins", setPins },
+        { "setLogLevel", setLogLevel },
         { NULL, NULL }
     };
     luaL_openlib( L, "plugin.http3.native", kVTable, 0 );

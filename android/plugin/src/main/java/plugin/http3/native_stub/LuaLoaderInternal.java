@@ -19,7 +19,9 @@ import org.chromium.net.CronetProvider;
 import org.chromium.net.UrlRequest;
 import org.chromium.net.UrlResponseInfo;
 import org.chromium.net.CronetException;
+import org.chromium.net.ExperimentalUrlRequest;
 import org.chromium.net.NetworkException;
+import org.chromium.net.RequestFinishedInfo;
 
 import java.io.ByteArrayOutputStream;
 import java.nio.ByteBuffer;
@@ -59,6 +61,73 @@ import java.util.concurrent.atomic.AtomicLong;
 public class LuaLoaderInternal implements JavaFunction {
 
     private static final String TAG = "HTTP3_Cronet";
+
+    // УРОВЕНЬ ЖУРНАЛА задаёт приложение — http3.setLogLevel (SetLogLevelWrapper):
+    //   0 — молчит (по умолчанию: без вызова в logcat нет ни строки плагина);
+    //   1 — info: сборка движка, отказы, и строка итога на каждый запрос с
+    //       замерами Cronet (DNS, соединение, TLS, повторное ли соединение, до
+    //       первого байта) — zhurnalItoga;
+    //   2 — debug: ещё начало запроса, перенаправления, ответ, причины отмены.
+    // Прежде строки писались всегда, а замеров запроса не было вовсе.
+    private static volatile int sUroven = 0;
+
+    private static void zhI(String s) { if (sUroven >= 1) Log.i(TAG, s); }
+    private static void zhW(String s) { if (sUroven >= 1) Log.w(TAG, s); }
+    private static void zhE(String s) { if (sUroven >= 1) Log.e(TAG, s); }
+    private static void zhD(String s) { if (sUroven >= 2) Log.i(TAG, s); }
+
+    // Адрес для журнала — без схемы и строки запроса: в ней бывают ключи.
+    private static String dlyaZhurnala(String url) {
+        if (url == null) return "";
+        int n = url.indexOf("://");
+        String s = n >= 0 ? url.substring(n + 3) : url;
+        int k = s.length();
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c == '?' || c == '#') { k = i; break; }
+        }
+        s = s.substring(0, k);
+        return s.length() > 160 ? s.substring(0, 160) : s;
+    }
+
+    private static String interval(Date a, Date b) {
+        return (a == null || b == null) ? "-" : (b.getTime() - a.getTime()) + " мс";
+    }
+
+    // Строка итога запроса (уровень info). По ней видно, где ушло время: новое
+    // соединение или повторное (socketReused), DNS, соединение и TLS, ожидание
+    // первого байта. Именно так отличается «сервер долго отвечал» от «запрос
+    // ушёл в соединение, которое уже умерло».
+    private static void zhurnalItoga(int requestId, String method, String url, RequestFinishedInfo info) {
+        if (sUroven < 1 || info == null) return;
+        RequestFinishedInfo.Metrics m = info.getMetrics();
+        UrlResponseInfo otvet = info.getResponseInfo();
+        StringBuilder s = new StringBuilder();
+        s.append('#').append(requestId).append(' ').append(method).append(' ').append(dlyaZhurnala(url)).append(" -> ");
+        if (info.getFinishedReason() == RequestFinishedInfo.SUCCEEDED && otvet != null) {
+            s.append(otvet.getHttpStatusCode());
+        } else if (info.getFinishedReason() == RequestFinishedInfo.CANCELED) {
+            s.append("отменён");
+        } else {
+            CronetException e = info.getException();
+            s.append("ошибка «").append(e != null ? e.getMessage() : "без причины").append('»');
+        }
+        Long vsego = m != null ? m.getTotalTimeMs() : null;
+        s.append(" за ").append(vsego != null ? vsego + " мс" : "-");
+        String protokol = otvet != null ? otvet.getNegotiatedProtocol() : null;
+        s.append("; ").append(protokol != null && !protokol.isEmpty() ? protokol : "протокол не сообщён");
+        if (m != null) {
+            s.append("; соединение ").append(m.getSocketReused() ? "повторное" : "новое");
+            if (!m.getSocketReused()) {
+                s.append(", DNS ").append(interval(m.getDnsStart(), m.getDnsEnd()))
+                 .append(", соединение ").append(interval(m.getConnectStart(), m.getConnectEnd()))
+                 .append(" (TLS ").append(interval(m.getSslStart(), m.getSslEnd())).append(')');
+            }
+            Long ttfb = m.getTtfbMs();
+            s.append(", до первого байта ").append(ttfb != null ? ttfb + " мс" : "-");
+        }
+        Log.i(TAG, s.toString());
+    }
 
     // Не чаще этого шлём события хода передачи. Порции приходят по 32 КБ, и на
     // быстрой сети их десятки в секунду; каждое событие — задача в очередь
@@ -208,7 +277,8 @@ public class LuaLoaderInternal implements JavaFunction {
             new CancelWrapper(),
             new GetMemoryStatsWrapper(),
             new CollectGarbageWrapper(),
-            new SetPinsWrapper()
+            new SetPinsWrapper(),
+            new SetLogLevelWrapper()
         };
         // Имя модуля должно совпадать с тем, по которому его требуют:
         // require("plugin.http3.ntv") -> класс plugin.http3.ntv.LuaLoader -> сюда.
@@ -261,7 +331,7 @@ public class LuaLoaderInternal implements JavaFunction {
                    .edit().putStringSet(KLYUCH_HOSTY, kopiya).apply();
         } catch (Throwable t) {
             // Не смогли сохранить — подсказка просто не переживёт перезапуск.
-            Log.w(TAG, "Не удалось сохранить список хостов: " + t.getMessage());
+            zhW("Не удалось сохранить список хостов: " + t.getMessage());
         }
         return true;
     }
@@ -282,7 +352,7 @@ public class LuaLoaderInternal implements JavaFunction {
         }
 
         try {
-            Log.i(TAG, "Инициализация Cronet через Google Play Services...");
+            zhI("Инициализация Cronet через Google Play Services...");
 
             CronetEngine.Builder builder = null;
 
@@ -292,12 +362,12 @@ public class LuaLoaderInternal implements JavaFunction {
                 for (CronetProvider provider : providers) {
                     if (provider.isEnabled()) {
                         builder = provider.createBuilder();
-                        Log.i(TAG, "Успешно найден доступный CronetProvider: " + provider.getName() + " (v" + provider.getVersion() + ")");
+                        zhI("Успешно найден доступный CronetProvider: " + provider.getName() + " (v" + provider.getVersion() + ")");
                         break;
                     }
                 }
             } catch (Throwable t) {
-                Log.w(TAG, "Не удалось опросить список CronetProvider: " + t.getMessage());
+                zhW("Не удалось опросить список CronetProvider: " + t.getMessage());
             }
 
             // 2. Если готовый провайдер еще не был инициализирован, запрашиваем установку Cronet через Google Play Services
@@ -307,7 +377,7 @@ public class LuaLoaderInternal implements JavaFunction {
                     Tasks.await(installTask, 5, TimeUnit.SECONDS);
                     builder = new CronetEngine.Builder(context);
                 } catch (Throwable t) {
-                    Log.w(TAG, "Установка CronetProvider через Google Play Services завершилась с ошибкой: " + t.getMessage());
+                    zhW("Установка CronetProvider через Google Play Services завершилась с ошибкой: " + t.getMessage());
                     return zapomnitSboy();
                 }
             }
@@ -326,9 +396,9 @@ public class LuaLoaderInternal implements JavaFunction {
                         builder.addPublicKeyPins(h, sPinKlyuchi, false, srok);
                     }
                     builder.enablePublicKeyPinningBypassForLocalTrustAnchors(false);
-                    Log.i(TAG, "Привязка ключей: хостов " + pinHosty.length + ", ключей " + sPinKlyuchi.size());
+                    zhI("Привязка ключей: хостов " + pinHosty.length + ", ключей " + sPinKlyuchi.size());
                 } catch (Throwable t) {
-                    Log.e(TAG, "Привязка ключей НЕ применена: " + t.getMessage());
+                    zhE("Привязка ключей НЕ применена: " + t.getMessage());
                 }
             }
 
@@ -340,7 +410,7 @@ public class LuaLoaderInternal implements JavaFunction {
                         .getStringSet(KLYUCH_HOSTY, null);
                 if (sohranyonnye != null) sHostyPodskazki.addAll(sohranyonnye);
             } catch (Throwable t) {
-                Log.w(TAG, "Не удалось прочитать список хостов: " + t.getMessage());
+                zhW("Не удалось прочитать список хостов: " + t.getMessage());
             }
             zapomnitHost(context, url);
             synchronized (sHostyPodskazki) {
@@ -349,7 +419,7 @@ public class LuaLoaderInternal implements JavaFunction {
                     // TLS. Иное объявил бы Alt-Svc, и Cronet возьмёт его сам.
                     builder.addQuicHint(h, 443, 443);
                 }
-                Log.i(TAG, "Подсказки HTTP/3 выданы хостам: " + sHostyPodskazki.size());
+                zhI("Подсказки HTTP/3 выданы хостам: " + sHostyPodskazki.size());
             }
 
             // Настраиваем дисковый кэш исключительно для сохранения Alt-Svc, сертификатов и сессионных токенов QUIC.
@@ -363,7 +433,7 @@ public class LuaLoaderInternal implements JavaFunction {
                 builder.setStoragePath(cacheDir.getAbsolutePath());
                 builder.enableHttpCache(CronetEngine.Builder.HTTP_CACHE_DISK_NO_HTTP, 10 * 1024 * 1024); // Дисковый кэш QUIC-метаданных 10 МБ
             } catch (Exception e) {
-                Log.w(TAG, "Не удалось настроить дисковый кэш Cronet: " + e.getMessage());
+                zhW("Не удалось настроить дисковый кэш Cronet: " + e.getMessage());
             }
 
             // Экспериментальные JSON-опции Cronet:
@@ -379,7 +449,7 @@ public class LuaLoaderInternal implements JavaFunction {
             String quicOptions = "\"QUIC\":{\"race_cert_verification\":true,\"delay_tcp_race\":true,\"initial_delay_for_broken_alternative_service_seconds\":10,\"connection_id_length\":4}";
             String dnsOptions = VSTROENNYY_DNS ? ",\"AsyncDNS\":{\"enable\":true}" : "";
             String experimentalOptions = "{" + quicOptions + dnsOptions + "}";
-            Log.i(TAG, "Резолвер: " + (VSTROENNYY_DNS ? "встроенный (AsyncDNS)" : "системный"));
+            zhI("Резолвер: " + (VSTROENNYY_DNS ? "встроенный (AsyncDNS)" : "системный"));
             try {
                 if (builder instanceof org.chromium.net.ExperimentalCronetEngine.Builder) {
                     ((org.chromium.net.ExperimentalCronetEngine.Builder) builder).setExperimentalOptions(experimentalOptions);
@@ -388,15 +458,15 @@ public class LuaLoaderInternal implements JavaFunction {
                     setExpMethod.invoke(builder, experimentalOptions);
                 }
             } catch (Exception e) {
-                Log.w(TAG, "Не удалось применить экспериментальные опции Cronet: " + e.getMessage());
+                zhW("Не удалось применить экспериментальные опции Cronet: " + e.getMessage());
             }
 
             sCronetEngine = builder.build();
             sCronetInitialized = true;
-            Log.i(TAG, "Cronet успешно инициализирован через Google Play Services.");
+            zhI("Cronet успешно инициализирован через Google Play Services.");
             return true;
         } catch (Throwable t) {
-            Log.w(TAG, "Не удалось инициализировать Cronet: " + t.getMessage());
+            zhW("Не удалось инициализировать Cronet: " + t.getMessage());
             return zapomnitSboy();
         }
     }
@@ -599,7 +669,7 @@ public class LuaLoaderInternal implements JavaFunction {
                         zapomnitHost(context, url);
                         startCronetRequest(requestId, url, finalMethod, finalHeaders, finalBody, finalTimeout, dispatcher, listenerRef, finalProgressOtpravki, finalProgressPriyoma);
                     } catch (Exception e) {
-                        Log.e(TAG, "Ошибка при запуске запроса Cronet: " + e.getMessage());
+                        zhE("Ошибка при запуске запроса Cronet: " + e.getMessage());
                         sActiveRequestsMap.remove(requestId);
                         sTotalFailed.incrementAndGet();
                         triggerFallback(dispatcher, listenerRef);
@@ -619,6 +689,27 @@ public class LuaLoaderInternal implements JavaFunction {
     // Lua-мост: setPins(hosts, pins, expires) -> true | false, причина
     // Набор привязки ключей (см. sPinHosty). Пустые hosts — привязки нет.
     // ===========================================================================
+    // Lua-мост: setLogLevel(уровень) -> true | false. 0 молчит, 1 info,
+    // 2 debug (см. sUroven). Обёртка переводит имена уровней в числа.
+    private static class SetLogLevelWrapper implements NamedJavaFunction {
+        @Override
+        public String getName() {
+            return "setLogLevel";
+        }
+
+        @Override
+        public int invoke(LuaState L) {
+            double n = L.checkNumber(1);
+            if (n < 0 || n > 2 || n != Math.floor(n)) {
+                L.pushBoolean(false);
+                return 1;
+            }
+            sUroven = (int) n;
+            L.pushBoolean(true);
+            return 1;
+        }
+    }
+
     private static class SetPinsWrapper implements NamedJavaFunction {
         @Override
         public String getName() {
@@ -792,11 +883,13 @@ public class LuaLoaderInternal implements JavaFunction {
         UrlRequest.Callback callback = new UrlRequest.Callback() {
             @Override
             public void onRedirectReceived(UrlRequest request, UrlResponseInfo info, String newLocation) {
+                zhD("#" + requestId + " перенаправление -> " + dlyaZhurnala(newLocation));
                 request.followRedirect();
             }
 
             @Override
             public void onResponseStarted(UrlRequest request, UrlResponseInfo info) {
+                zhD("#" + requestId + " ответ начат: " + info.getHttpStatusCode() + ", " + info.getNegotiatedProtocol());
                 if (progressPriyoma) {
                     ozhidaetsyaVsego[0] = ozhidaemayaDlina(info);
                     otpravitProgress(dispatcher, listenerRef, requestId, "began",
@@ -812,7 +905,7 @@ public class LuaLoaderInternal implements JavaFunction {
                 try {
                     responseChannel.write(byteBuffer);
                 } catch (Exception e) {
-                    Log.e(TAG, "Ошибка записи тела ответа: " + e.getMessage());
+                    zhE("Ошибка записи тела ответа: " + e.getMessage());
                 }
                 if (progressPriyoma) {
                     prinyatoVsego[0] += skolko;
@@ -935,7 +1028,7 @@ public class LuaLoaderInternal implements JavaFunction {
                         try {
                             CoronaLua.dispatchEvent(L, listenerRef, 0);
                         } catch (Exception e) {
-                            Log.e(TAG, "Ошибка диспетчеризации Lua события: " + e.getMessage());
+                            zhE("Ошибка диспетчеризации Lua события: " + e.getMessage());
                         } finally {
                             CoronaLua.deleteRef(L, listenerRef);
                         }
@@ -948,7 +1041,7 @@ public class LuaLoaderInternal implements JavaFunction {
                 if (watchdogHolder[0] != null) watchdogHolder[0].cancel(false);
                 sActiveRequestsMap.remove(requestId);
                 sTotalFailed.incrementAndGet();
-                Log.w(TAG, "Cronet request failed: " + error.getMessage());
+                zhW("Cronet request failed: " + error.getMessage());
                 if (error instanceof NetworkException
                         && ((NetworkException) error).getCronetInternalErrorCode() == OSHIBKA_PRIVYAZKI
                         && hostPodPrivyazkoy(url)) {
@@ -966,6 +1059,8 @@ public class LuaLoaderInternal implements JavaFunction {
                 sActiveRequestsMap.remove(requestId);
                 sTotalFailed.incrementAndGet();
 
+                zhD("#" + requestId + " отменён: " + (otmenenVyzyvayushchim.get() ? "вызывающим"
+                        : (poTaymautu.get() ? "по таймауту" : "сбой транспорта")));
                 if (otmenenVyzyvayushchim.get()) {
                     // Отмену заказал вызывающий. network.request в Solar2D в этом
                     // случае слушателя не зовёт вовсе - он и так знает, что
@@ -987,6 +1082,19 @@ public class LuaLoaderInternal implements JavaFunction {
 
         UrlRequest.Builder requestBuilder = sCronetEngine.newUrlRequestBuilder(url, callback, sExecutor);
         requestBuilder.setHttpMethod(method);
+        zhD("#" + requestId + " " + method + " " + dlyaZhurnala(url) + ", таймаут " + timeoutSec + " с, тело "
+                + (body != null ? body.length : 0) + " Б");
+        // Замеры Cronet собирает, только если его попросить, — и только при
+        // включённом журнале: иначе это работа впустую на каждом запросе.
+        if (sUroven >= 1 && requestBuilder instanceof ExperimentalUrlRequest.Builder) {
+            ((ExperimentalUrlRequest.Builder) requestBuilder).setRequestFinishedListener(
+                new RequestFinishedInfo.Listener(sExecutor) {
+                    @Override
+                    public void onRequestFinished(RequestFinishedInfo info) {
+                        zhurnalItoga(requestId, method, url, info);
+                    }
+                });
+        }
 
         for (Map.Entry<String, String> entry : headers.entrySet()) {
             requestBuilder.addHeader(entry.getKey(), entry.getValue());
@@ -1067,7 +1175,7 @@ public class LuaLoaderInternal implements JavaFunction {
                 try {
                     CoronaLua.dispatchEvent(L, listenerRef, 0);
                 } catch (Exception e) {
-                    Log.e(TAG, "Ошибка события прогресса: " + e.getMessage());
+                    zhE("Ошибка события прогресса: " + e.getMessage());
                 }
             }
         });
@@ -1205,7 +1313,7 @@ public class LuaLoaderInternal implements JavaFunction {
                 try {
                     CoronaLua.dispatchEvent(L, listenerRef, 0);
                 } catch (Exception e) {
-                    Log.e(TAG, "Ошибка отправки события в Lua: " + e.getMessage());
+                    zhE("Ошибка отправки события в Lua: " + e.getMessage());
                 } finally {
                     CoronaLua.deleteRef(L, listenerRef);
                 }
@@ -1235,7 +1343,7 @@ public class LuaLoaderInternal implements JavaFunction {
                 try {
                     CoronaLua.dispatchEvent(L, listenerRef, 0);
                 } catch (Exception e) {
-                    Log.e(TAG, "Ошибка отправки события фоллбэка в Lua: " + e.getMessage());
+                    zhE("Ошибка отправки события фоллбэка в Lua: " + e.getMessage());
                 } finally {
                     CoronaLua.deleteRef(L, listenerRef);
                 }

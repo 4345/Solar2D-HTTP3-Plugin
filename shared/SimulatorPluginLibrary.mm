@@ -93,6 +93,26 @@ static inline void SafeCoronaLuaDispatchEvent(lua_State *L, CoronaLuaRef ref) {
 // точности итога порог не сказывается. Порог тот же, что у Android.
 static const NSTimeInterval kProgressPauza = 0.5;
 
+// УРОВЕНЬ ЖУРНАЛА задаёт приложение — http3.setLogLevel (L_setLogLevel):
+//   0 — молчит (по умолчанию: без вызова в журнале устройства ни строки);
+//   1 — info: строка итога на каждый запрос с замерами NSURLSession (DNS,
+//       соединение, TLS, повторное ли соединение, до первого байта) и отказы;
+//   2 — debug: ещё начало запроса и его завершение с ошибкой.
+// Пишет NSLog с меткой [HTTP3] — журнал устройства (Console.app, log stream).
+static volatile int g_UrovenZhurnala = 0;
+
+// Адрес для журнала — хост и путь, без строки запроса: в ней бывают ключи.
+static NSString *DlyaZhurnala(NSURL *url) {
+    if (!url) return @"";
+    NSString *s = [NSString stringWithFormat:@"%@%@", url.host ?: @"", url.path ?: @""];
+    return s.length > 160 ? [s substringToIndex:160] : s;
+}
+
+static NSString *Interval(NSDate *a, NSDate *b) {
+    if (!a || !b) return @"-";
+    return [NSString stringWithFormat:@"%.0f мс", [b timeIntervalSinceDate:a] * 1000.0];
+}
+
 // Контекст одной задачи. Появился вместе с прогрессом: обработчик-блок
 // (completionHandler) вызывается ОДИН раз, готовым ответом, и промежуточных
 // событий из него не достать — NSURLSession не зовёт didReceiveData, когда
@@ -338,11 +358,38 @@ static inline NSValue *KlyuchZadachi(NSURLSessionTask *task) {
               task:(NSURLSessionTask *)task
 didFinishCollectingMetrics:(NSURLSessionTaskMetrics *)metrics {
     NSString *imya = metrics.transactionMetrics.lastObject.networkProtocolName;
-    if (imya.length > 0) {
-        @synchronized (self) {
-            self.protokolZadachi[KlyuchZadachi(task)] = imya;
-        }
+    NSInteger reqId = 0;
+    @synchronized (self) {
+        if (imya.length > 0) self.protokolZadachi[KlyuchZadachi(task)] = imya;
+        HTTP3Zadacha *z = self.zadachi[KlyuchZadachi(task)];
+        if (z) reqId = z.reqId;
     }
+    if (g_UrovenZhurnala < 1) return;
+    // Строка итога (уровень info). По ней видно, где ушло время: новое
+    // соединение или повторное, DNS, соединение и TLS, ожидание первого
+    // байта — так отличается «сервер долго отвечал» от «запрос ушёл в
+    // соединение, которое уже умерло».
+    NSURLSessionTaskTransactionMetrics *m = metrics.transactionMetrics.lastObject;
+    NSMutableString *s = [NSMutableString stringWithFormat:@"#%ld %@ %@ -> ", (long)reqId,
+        task.originalRequest.HTTPMethod ?: @"GET", DlyaZhurnala(task.originalRequest.URL)];
+    if ([task.response isKindOfClass:[NSHTTPURLResponse class]]) {
+        [s appendFormat:@"%ld", (long)((NSHTTPURLResponse *)task.response).statusCode];
+    } else {
+        [s appendString:@"ответа нет"];
+    }
+    [s appendFormat:@" за %.0f мс; %@", metrics.taskInterval.duration * 1000.0,
+        imya.length > 0 ? imya : @"протокол не сообщён"];
+    if (m) {
+        [s appendFormat:@"; соединение %@", m.isReusedConnection ? @"повторное" : @"новое"];
+        if (!m.isReusedConnection) {
+            [s appendFormat:@", DNS %@, соединение %@ (TLS %@)",
+                Interval(m.domainLookupStartDate, m.domainLookupEndDate),
+                Interval(m.connectStartDate, m.connectEndDate),
+                Interval(m.secureConnectionStartDate, m.secureConnectionEndDate)];
+        }
+        [s appendFormat:@", до первого байта %@", Interval(m.requestStartDate, m.responseStartDate)];
+    }
+    NSLog(@"[HTTP3] %@", s);
 }
 
 // Запрос мгновенного использования физической памяти процесса (Resident Set Size)
@@ -469,6 +516,10 @@ static void OtpravitProgress(HTTP3Zadacha *z, NSString *faza,
             self.zadachi[KlyuchZadachi(task)] = z;
         }
 
+        if (g_UrovenZhurnala >= 2) {
+            NSLog(@"[HTTP3] #%ld %@ %@, таймаут %.1f с, тело %lu Б", (long)reqId, request.HTTPMethod,
+                  DlyaZhurnala(url), timeout, (unsigned long)bodyData.length);
+        }
         [task resume];
         return reqId;
     }
@@ -563,7 +614,9 @@ didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge
         completionHandler(NSURLSessionAuthChallengeUseCredential, [NSURLCredential credentialForTrust:trust]);
         return;
     }
-    NSLog(@"[HTTP3] %@: ключ сервера не из набора привязки — соединение отвергнуто", prostranstvo.host);
+    if (g_UrovenZhurnala >= 1) {
+        NSLog(@"[HTTP3] %@: ключ сервера не из набора привязки — соединение отвергнуто", prostranstvo.host);
+    }
     @synchronized (self) {
         HTTP3Zadacha *z = self.zadachi[KlyuchZadachi(task)];
         if (z) z.pinOtkaz = YES;
@@ -637,6 +690,10 @@ didCompleteWithError:(NSError *)error {
         // вызывающий.
         BOOL isError = (error != nil);
         NSString *errorDesc = error ? error.localizedDescription : nil;
+        if (error && g_UrovenZhurnala >= 2) {
+            NSLog(@"[HTTP3] #%ld ошибка: %@ (%@ %ld)", (long)z.reqId, error.localizedDescription,
+                  error.domain, (long)error.code);
+        }
         // Отказ привязки — своя причина: не сбой сети и не отмена вызывающим.
         BOOL pinOtkaz = z.pinOtkaz;
         if (pinOtkaz) {
@@ -1044,6 +1101,19 @@ static int L_setPins(lua_State *L) {
     return 1;
 }
 
+// setLogLevel(уровень) — 0 молчит, 1 info, 2 debug (g_UrovenZhurnala).
+// Ответ — true; неверный уровень — false. Обёртка переводит имена в числа.
+static int L_setLogLevel(lua_State *L) {
+    lua_Number n = luaL_checknumber(L, 1);
+    if (n < 0 || n > 2 || n != (lua_Number)(long)n) {
+        lua_pushboolean(L, 0);
+        return 1;
+    }
+    g_UrovenZhurnala = (int)n;
+    lua_pushboolean(L, 1);
+    return 1;
+}
+
 static const struct luaL_Reg kFunctions[] = {
     {"request", L_request},
     {"initiateRequest", L_initiateRequest},
@@ -1052,6 +1122,7 @@ static const struct luaL_Reg kFunctions[] = {
     {"collectGarbage", L_collectGarbage},
     {"pumpEvents", L_pumpEvents},
     {"setPins", L_setPins},
+    {"setLogLevel", L_setLogLevel},
     {NULL, NULL}
 };
 
